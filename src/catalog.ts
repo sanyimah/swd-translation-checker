@@ -84,3 +84,25 @@ export async function mergeTranslationCatalog(
     );
   }
 }
+
+export async function replaceTranslationCatalog(
+  cwd: string,
+  translationsDir: string,
+  approvedCatalog: TranslationCatalog,
+): Promise<void> {
+  const directory = path.resolve(cwd, translationsDir);
+  await mkdir(directory, { recursive: true });
+  const existing = await readTranslationCatalog(cwd, translationsDir);
+  const locales = new Set(["en", ...Object.keys(existing), ...Object.keys(approvedCatalog)]);
+  for (const locale of locales) {
+    const values = approvedCatalog[locale] ?? {};
+    const sorted = Object.fromEntries(
+      Object.entries(values).sort(([a], [b]) => a.localeCompare(b)),
+    );
+    await writeFile(
+      path.join(directory, `${locale}.json`),
+      `${JSON.stringify(sorted, null, 2)}\n`,
+      "utf8",
+    );
+  }
+}

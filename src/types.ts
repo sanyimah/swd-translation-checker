@@ -1,5 +1,7 @@
 import type { TranslationCatalog } from "./catalog.js";
 
+export type SourceLocation = Pick<KeyOccurrence, "file" | "line" | "column">;
+
 export interface KeyOccurrence {
   key: string;
   file: string;
@@ -39,6 +41,8 @@ export interface ApiAdapter {
   fetchExisting(appId: string): Promise<string[]>;
   /** Return this app's locale dictionaries when the API supports catalog pulls. */
   fetchCatalog?(appId: string): Promise<TranslationCatalog>;
+  /** Reconcile the complete source-key inventory without sending local translations. */
+  syncSources?(appId: string, keys: string[], locations?: Record<string, SourceLocation[]>): Promise<void | { draftsCreated?: number; draftError?: string }>;
   /** Register one batch of keys. Return `failed` for normal failures instead of throwing. */
   register(
     keys: string[],
@@ -73,6 +77,12 @@ export interface HttpApiConfig {
   parseExisting?: (body: unknown) => string[];
   /** Turn the GET response body into locale dictionaries. Defaults to locale-keyed objects. */
   parseCatalog?: (body: unknown) => TranslationCatalog;
+  /** Optional complete source inventory endpoint for approval-based workflows. */
+  sourcesUrl?: (appId: string) => string;
+  /** Build a source-only inventory payload; translations are never included. */
+  buildSourcesPayload?: (keys: string[], appId: string, locations?: Record<string, SourceLocation[]>) => unknown;
+  /** Optional endpoint that creates missing translation drafts after source sync. */
+  draftsUrl?: (appId: string) => string;
 
   /** Default: `/Generics/TranslationRequests` */
   postUrl?: string | ((appId: string) => string);
@@ -93,6 +103,8 @@ export interface HttpApiConfig {
 }
 
 export interface ToolkitConfig {
+  /** Submit source keys and pull approved translations through ReviewDesk SQL Server. */
+  reviewDesk?: boolean;
   /** Optional display name for logs and reports; appId remains the API identity. */
   projectName?: string;
   appId?: string;

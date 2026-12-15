@@ -3,7 +3,7 @@
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
-  "version": "0.1.23",
+  "version": "0.1.28",
   "description": "Sets up runtime translations and locale generation for JavaScript and TypeScript projects.",
   "keywords": [
     "i18n",
@@ -11,7 +11,6 @@
     "translations",
     "react",
     "cli",
-    "mymemory",
     "runtime-i18n",
     "grammar"
   ],
@@ -68,7 +67,9 @@
     "demo:sync": "npm run build && cd demo && node ../dist/cli.js sync --apply --yes",
     "test": "node scripts/test-node16.mjs run",
     "postinstall": "node scripts/postinstall.cjs",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run build && npm test",
+    "prepack": "npm run build && node scripts/package-deepl.cjs stage",
+    "postpack": "node scripts/package-deepl.cjs clean"
   },
   "dependencies": {
     "chokidar": "^4.0.3",
@@ -77,13 +78,14 @@
     "fast-glob": "^3.3.2",
     "gramma": "^1.6.0",
     "jiti": "^2.4.2",
+    "mssql": "^10.0.6",
     "node-fetch": "^3.3.2",
+    "sql.js": "^1.13.0",
     "translate": "^3.1.1",
     "typescript": "^5.6.0"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
-    "sql.js": "^1.13.0",
     "vitest": "^2.1.0"
   }
 }

@@ -1,11 +1,10 @@
-const fs = require("node:fs");
 const path = require("node:path");
 
 const appDirectory = process.env.INIT_CWD;
 
 if (
   appDirectory &&
-  fs.existsSync(path.join(appDirectory, "src", "initializer.ts"))
+  path.resolve(appDirectory) === path.resolve(__dirname, "..")
 ) {
   console.log(
     "[swd-translation-checker] Skipping automatic setup in the package source checkout.",

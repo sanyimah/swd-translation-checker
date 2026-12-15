@@ -1,4 +1,4 @@
-import type { ApiAdapter, BatchOutcome, HttpApiConfig, HttpResponseLike } from "./types.js";
+import type { ApiAdapter, BatchOutcome, HttpApiConfig, HttpResponseLike, SourceLocation } from "./types.js";
 import { parseExisting } from "./parse.js";
 import { parseTranslationCatalog } from "./catalog.js";
 import nodeFetch from "node-fetch";
@@ -31,14 +31,14 @@ export function createHttpAdapter(cfg: HttpApiConfig): ApiAdapter {
 
   const postPath = (appId: string) =>
     typeof cfg.postUrl === "function" ? cfg.postUrl(appId) : (cfg.postUrl ?? "/Generics/TranslationRequests");
+  const sourcesPath = cfg.sourcesUrl;
 
   async function resolveHeaders(): Promise<Record<string, string>> {
     return typeof cfg.headers === "function" ? await cfg.headers() : (cfg.headers ?? {});
   }
 
-  // GET: retry on network errors, 429 and 5xx.
-  // POST: retry only on 429/502/503/504 - never on timeouts, since the server may have processed it.
-  async function send(method: "GET" | "POST", url: string, body?: unknown): Promise<HttpResponseLike> {
+  // GET retries network errors and 429/5xx; mutations retry selected transient statuses only.
+  async function send(method: "GET" | "POST" | "PUT", url: string, body?: unknown): Promise<HttpResponseLike> {
     const payload = JSON.stringify(body);
     if (method === "POST" && payload === undefined) {
       throw new Error("buildPayload() must return a JSON-serializable request body.");
@@ -132,6 +132,43 @@ export function createHttpAdapter(cfg: HttpApiConfig): ApiAdapter {
       }
       return catalog;
     },
+
+    ...(sourcesPath
+      ? {
+          async syncSources(appId: string, keys: string[], locations?: Record<string, SourceLocation[]>) {
+            const p = sourcesPath(appId);
+            const res = await send(
+              "PUT",
+              joinUrl(cfg.baseUrl, p),
+              cfg.buildSourcesPayload
+                ? cfg.buildSourcesPayload(keys, appId, locations)
+                : { appId, keys },
+            );
+            if (res.status < 200 || res.status >= 300) {
+              throw new Error(`PUT ${p} failed with HTTP ${res.status}: ${snippet(res.body)}`);
+            }
+            if (cfg.draftsUrl) {
+              const draftsPath = cfg.draftsUrl(appId);
+              try {
+                const draftsResponse = await send(
+                  "POST",
+                  joinUrl(cfg.baseUrl, draftsPath),
+                  { appId },
+                );
+                if (draftsResponse.status < 200 || draftsResponse.status >= 300) {
+                  return {
+                    draftError: `POST ${draftsPath} failed with HTTP ${draftsResponse.status}: ${snippet(draftsResponse.body)}`,
+                  };
+                }
+                const result = draftsResponse.body as { created?: unknown } | null;
+                return { draftsCreated: typeof result?.created === "number" ? result.created : undefined };
+              } catch (error) {
+                return { draftError: error instanceof Error ? error.message : String(error) };
+              }
+            }
+          },
+        }
+      : {}),
 
     async register(keys, appId, catalog): Promise<BatchOutcome> {
       try {

@@ -10,10 +10,11 @@ export interface SourceWatcher {
 }
 
 export function watchSourceChanges(
-  sourceDirectory: string,
+  sourceDirectory: string | string[],
   onChange: () => Promise<void>,
 ): SourceWatcher {
   const watcher = watch(sourceDirectory, {
+    ignored: /(^|[\\/])(node_modules|\.git|\.next|dist|build|coverage|\.cache)([\\/]|$)/,
     ignoreInitial: true,
     awaitWriteFinish: { stabilityThreshold: 150, pollInterval: 30 },
   });
@@ -44,7 +45,7 @@ export function watchSourceChanges(
 
   watcher.on("all", (event, file) => {
     if (!["add", "change", "unlink"].includes(event)) return;
-    const relative = path.relative(sourceDirectory, file);
+    const relative = path.basename(file);
     if (!SOURCE_EXTENSION.test(relative) || GENERATED_FILE.test(relative)) return;
 
     if (timer) clearTimeout(timer);

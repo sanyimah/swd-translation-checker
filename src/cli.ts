@@ -1,18 +1,23 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import {
   readFile as readFileAsync,
   writeFile as writeFileAsync,
 } from "node:fs/promises";
-import dotenv from "dotenv";
+import { loadTranslationSettings } from "./review-settings.js";
 import path from "node:path";
 import readline from "node:readline";
 import { runDevWithTranslationWatch } from "./dev-runner.js";
+import { withSyncDeepLKey } from "./company-deepl.js";
 import { changedFiles, discoverFiles, scanProject } from "./scanner.js";
-import { convertJsxText } from "./converter.js";
+import { convertJsxText, wrapApplicationText } from "./converter.js";
 import { loadConfig } from "./config.js";
-import { mergeTranslationCatalog, readTranslationCatalog } from "./catalog.js";
+import {
+  mergeTranslationCatalog,
+  readTranslationCatalog,
+  replaceTranslationCatalog,
+} from "./catalog.js";
+import { writeRuntimeCatalogFile } from "./generator.js";
 import { diffKeys } from "./differ.js";
 import { createHttpAdapter } from "./http-adapter.js";
 import { createMockAdapter } from "./mock-adapter.js";
@@ -26,16 +31,16 @@ import {
 import { registerKeys } from "./registrar.js";
 import { initializeProject } from "./initializer.js";
 import { watchSourceChanges } from "./watcher.js";
-import { startDiagnosticsServer } from "./diagnostics-server.js";
+import { DiagnosticsPortInUseError, startDiagnosticsServer } from "./diagnostics-server.js";
 import type { ApiAdapter, RegisterSummary, ResolvedConfig } from "./types.js";
 
 const HELP = `i18n-keys - find i18next keys in source and register missing ones
 
 Usage:
-  i18n-keys generate [options]   Scan t() strings in src/, review new English strings, translate missing strings, and write locale files
-  i18n-keys watch [options]      Watch src/ and regenerate translations when source files change
+  i18n-keys generate [options]   Locally translate missing strings with DeepL and write locale files
+  i18n-keys watch [options]      Watch src/, submit source keys, and refresh approved catalogs
   i18n-keys dev                  Run the app with live translation watching and source diagnostics
-  i18n-keys prepare              Pull API translations, generate missing locales, and push missing entries
+  i18n-keys prepare              Submit source keys, pull approved translations, and archive removed keys
   i18n-keys convert [options]    Preview wrapping plain JSX text in a translation function
   i18n-keys scan  [options]     Discover keys. No network.
   i18n-keys check [options]     Scan + compare with the API. Never writes.
@@ -132,7 +137,7 @@ async function ask(question: string): Promise<string> {
 }
 
 async function configureCustomTranslation(): Promise<void> {
-  const engine = await ask("Translate engine (google/deepl/libre/yandex) [google]: ");
+  const engine = await ask("Translate engine (deepl/google/libre/yandex) [deepl]: ");
   const key = await ask("Translate API key (leave blank for none): ");
   const url = await ask("Translate URL (optional, leave blank for default): ");
   if (engine) process.env.TRANSLATE_ENGINE = engine;
@@ -143,7 +148,7 @@ async function configureCustomTranslation(): Promise<void> {
       `Custom translation service configured${engine ? ` (engine: ${engine})` : ""}${key ? " with API key" : ""}.`,
     );
   } else {
-    console.log("No custom translation settings entered; using default MyMemory.");
+    console.log("No custom translation settings entered; using DeepL by default.");
   }
 }
 
@@ -195,11 +200,8 @@ async function main(): Promise<number> {
     return command ? 0 : 1;
   }
 
-  const envFile = path.join(cwd, ".env");
-  if (existsSync(envFile)) {
-    const result = dotenv.config({ path: envFile });
-    if (result.error) throw result.error;
-  }
+  const launchEnv = { ...process.env };
+  if (command !== "dev") loadTranslationSettings(cwd);
 
   if (command === "init") {
     try {
@@ -209,10 +211,10 @@ async function main(): Promise<number> {
       );
       console.log(
         result.configCreated
-          ? "Created i18n-keys.config.mjs with src/ scanning and an optional API configuration."
+          ? "Created i18n-keys.config.mjs. Set TRANSLATIONS_DB_CONNECTION_STRING in .env.local to sync with ReviewDesk."
           : "Preserved the existing i18n-keys config; verify its scan and runtime catalog paths.",
       );
-      console.log(`Bootstrapped runtime catalogs in ${result.entrypoint}.`);
+      console.log(result.entrypoint ? `Bootstrapped runtime catalogs in ${result.entrypoint}.` : "Enabled source sync without a runtime entrypoint.");
       if (result.hooksAdded.length) {
         console.log(`Added translation preparation hooks: ${result.hooksAdded.join(", ")}.`);
       } else if (result.hooksReady) {
@@ -256,23 +258,12 @@ async function main(): Promise<number> {
     }
   }
 
-  const cfg = await loadConfig(
-    cwd,
-    flags.config as string | undefined,
-    ["scan", "generate", "prepare", "watch", "dev", "convert"].includes(command),
-  );
-
-  if (command === "watch") {
-    if (!flags["no-initial"]) await runPrepareForWatcher(cwd);
-    await watchForTranslationChanges(cwd, cfg);
-    return 0;
-  }
-
   if (command === "dev") {
     const packageJson = JSON.parse(
       await readFileAsync(path.join(cwd, "package.json"), "utf8"),
     ) as { scripts?: Record<string, string> };
-    const originalCommand = packageJson.scripts?.["i18n-keys:dev:original"];
+    const script = positional[1] ?? "dev";
+    const originalCommand = packageJson.scripts?.[`i18n-keys:${script}:original`];
     if (!originalCommand) {
       throw new Error(
         "Live translation watching is not initialized. Run `npx i18n-keys init` to configure the dev script.",
@@ -282,6 +273,17 @@ async function main(): Promise<number> {
       throw new Error("Could not locate the i18n-keys CLI entrypoint for dev watching.");
     }
     return runDevWithTranslationWatch(cwd, originalCommand, process.argv[1]);
+  }
+
+  const cfg = await loadConfig(
+    cwd,
+    flags.config as string | undefined,
+    ["scan", "generate", "prepare", "watch", "convert"].includes(command),
+  );
+  if (command === "watch") {
+    if (!flags["no-initial"]) await runPrepareForWatcher(cwd, launchEnv);
+    await watchForTranslationChanges(cwd, cfg, launchEnv);
+    return 0;
   }
 
   // Incremental scan: only affects which files are *scanned*; the DB comparison is always full.
@@ -327,8 +329,42 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (command === "prepare" && process.env.I18N_AUTO_WRAP !== "false" && cfg.functions.includes("t")) {
+    for (const file of await discoverFiles(cfg, restrict)) {
+      const source = await readFileAsync(file, "utf8");
+      const updated = wrapApplicationText(file, source);
+      if (updated === source) continue;
+      if (source !== await readFileAsync(file, "utf8")) continue;
+      await writeFileAsync(file, updated, "utf8");
+      console.log(`Wrapped JSX text in ${path.relative(cwd, file)}`);
+    }
+  }
+  const connection = process.env.TRANSLATIONS_DB_CONNECTION_STRING?.trim();
+  const sqlReview = command === "prepare" && !cfg.adapter &&
+    cfg.reviewDesk;
+  if (sqlReview && (!connection || connection.startsWith("file:"))) {
+    throw new Error("ReviewDesk requires TRANSLATIONS_DB_CONNECTION_STRING for SQL Server.");
+  }
+  if (sqlReview) cfg.maxKeyLength = Math.min(cfg.maxKeyLength, 2000);
   const scan = await scanProject(cfg, restrict);
+  const incomplete = scan.issues.some(issue => issue.level === "error");
+  if (sqlReview && incomplete) {
+    for (const issue of scan.issues) {
+      if (issue.level === "error") issue.level = "warning";
+    }
+    console.warn("Skipped invalid keys. Existing ReviewDesk sources will not be archived.");
+  }
   printScan(scan, cfg, !!flags.verbose);
+  const scanReport = flags.json as string | undefined;
+  if ((command === "scan" || command === "prepare") && scanReport) {
+    await writeFileAsync(path.resolve(cwd, scanReport), JSON.stringify({
+      filesScanned: scan.filesScanned,
+      keys: Object.fromEntries(scan.keys),
+      unresolvedDynamicKeys: scan.dynamic,
+      issues: scan.issues,
+      readErrors: scan.readErrors,
+    }, null, 2) + "\n", "utf8");
+  }
 
   let exitCode = 0;
   if (cfg.dynamicKeys === "error" && scan.dynamic.length) exitCode = 1;
@@ -337,17 +373,85 @@ async function main(): Promise<number> {
   if (command === "prepare") {
     const keys = [...scan.keys.keys()];
     const apiConfigured = Boolean(cfg.api?.baseUrl || cfg.adapter);
-    if (!apiConfigured) {
-      console.log(
-        "\nAPI sync skipped; set TRANSLATIONS_API_URL in .env to enable API pull and push.",
-      );
-      await generateTranslations(keys, cwd, cfg);
+    if (!apiConfigured && !sqlReview) {
+      if (process.env.TRANSLATIONS_API_TOKEN?.trim() && !connection) {
+        throw new Error("ReviewDesk token found but no SQL connection. Set TRANSLATIONS_DB_CONNECTION_STRING or ConnectionStrings__Translations once on this machine. No strings sent.");
+      }
+      console.log("Local SQLite mode. No strings sent to ReviewDesk. Set TRANSLATIONS_DB_CONNECTION_STRING for SQL sync.");
+      if (exitCode || scan.readErrors.length) return 1;
+      const { prepareAutomaticCatalog } = await import("./automatic.js");
+      await prepareAutomaticCatalog(cwd, cfg, keys);
       return exitCode;
+    }
+    if (!cfg.appId && sqlReview && process.env.TRANSLATIONS_API_TOKEN?.trim()) {
+      cfg.appId = process.env.I18N_APP_ID || "resolved-by-token";
     }
     if (!cfg.appId) {
       throw new Error("Config error: `appId` is required for automatic API sync.");
     }
-    const adapter = pickAdapter(cfg, false);
+    const adapter = sqlReview ? undefined : pickAdapter(cfg, false);
+    if (!adapter || adapter.syncSources) {
+      if (adapter && !adapter.fetchCatalog) {
+        throw new Error(
+          "Config error: source reconciliation requires an API adapter with fetchCatalog().",
+        );
+      }
+      if (restrict) {
+        throw new Error(
+          "Source reconciliation requires a complete scan. Remove --since or --staged before running prepare.",
+        );
+      }
+      if (exitCode !== 0 || scan.readErrors.length > 0) {
+        console.error("Skipped source reconciliation because the source scan was incomplete or invalid.");
+        return 1;
+      }
+      if (keys.length === 0) {
+        console.warn("Skipped source reconciliation because the scan found no keys.");
+        return exitCode;
+      }
+      const locations = Object.fromEntries(
+        [...scan.keys].map(([key, occurrences]) => [
+          key,
+          occurrences.slice(0, 20).map(({ file, line, column }) => ({
+            file: path.isAbsolute(file) ? path.relative(cwd, file) : file,
+            line,
+            column,
+          })),
+        ]),
+      );
+      const appId = cfg.appId;
+      if (!adapter) {
+        const { syncReviewDesk } = await import("./review-desk.js");
+        const catalog = await syncReviewDesk(connection!, appId, cfg.projectName ?? appId, keys, locations, !incomplete);
+        await replaceTranslationCatalog(cwd, cfg.translationsDir, catalog);
+        await writeRuntimeCatalogFile(path.resolve(cwd, cfg.runtimeCatalog), catalog);
+        return exitCode;
+      }
+      const syncSources = adapter.syncSources!.bind(adapter);
+      const submit = () => syncSources(appId, keys, locations);
+      const syncResult = cfg.adapter ? await withSyncDeepLKey(submit) : await submit();
+      if (syncResult?.draftError) {
+        console.warn(`Draft generation failed: ${syncResult.draftError}`);
+      } else if (syncResult?.draftsCreated !== undefined) {
+        console.log(`Created ${syncResult.draftsCreated} draft translation(s) for review.`);
+      }
+      console.log(`Submitted ${keys.length} source key(s) for translation review.`);
+      const approvedCatalog = await adapter.fetchCatalog!(cfg.appId);
+      await replaceTranslationCatalog(cwd, cfg.translationsDir, approvedCatalog);
+      await writeRuntimeCatalogFile(
+        path.resolve(cwd, cfg.runtimeCatalog),
+        approvedCatalog,
+      );
+      const approvedCount = Object.values(approvedCatalog).reduce(
+        (total, dictionary) => total + Object.keys(dictionary).length,
+        0,
+      );
+      console.log(
+        `Scanned ${keys.length} keys and pulled ${approvedCount} catalog entries into ${cfg.translationsDir}.`,
+      );
+      return exitCode;
+    }
+
     let remoteCatalog: Record<string, Record<string, string>> = {};
     if (adapter.fetchCatalog) {
       remoteCatalog = await adapter.fetchCatalog(cfg.appId);
@@ -533,7 +637,7 @@ async function main(): Promise<number> {
   return exitCode;
 }
 
-function runPrepareForWatcher(cwd: string): Promise<void> {
+function runPrepareForWatcher(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
   const cliFile = process.argv[1];
   if (!cliFile) {
     return Promise.reject(
@@ -543,7 +647,7 @@ function runPrepareForWatcher(cwd: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.resolve(cliFile), "prepare"], {
       cwd,
-      env: process.env,
+      env,
       stdio: "inherit",
     });
     child.once("error", reject);
@@ -564,11 +668,25 @@ function runPrepareForWatcher(cwd: string): Promise<void> {
 async function watchForTranslationChanges(
   cwd: string,
   cfg: ResolvedConfig,
+  env: NodeJS.ProcessEnv,
 ): Promise<void> {
-  const diagnosticsServer = await startDiagnosticsServer(cfg);
-  const sourceDirectory = path.join(cwd, "src");
-  const sourceWatcher = watchSourceChanges(sourceDirectory, () =>
-    runPrepareForWatcher(cwd),
+  const configuredPort = process.env.I18N_DIAGNOSTICS_PORT?.trim();
+  const diagnosticsPort = configuredPort ? Number(configuredPort) : undefined;
+  if (diagnosticsPort !== undefined &&
+      (!Number.isInteger(diagnosticsPort) || diagnosticsPort < 1 || diagnosticsPort > 65535)) {
+    throw new Error("I18N_DIAGNOSTICS_PORT must be an integer between 1 and 65535.");
+  }
+  const diagnosticsServer = await startDiagnosticsServer(cfg, diagnosticsPort).catch((error: unknown) => {
+    if (!(error instanceof DiagnosticsPortInUseError)) throw error;
+    console.warn(`${error.message} Source key syncing will continue.`);
+    return undefined;
+  });
+  const roots = [...new Set(cfg.include.map(pattern => {
+    const prefix = pattern.split(/[*?{\[]/)[0];
+    return path.resolve(cwd, path.dirname(prefix + "file"));
+  }))];
+  const sourceWatcher = watchSourceChanges(roots, () =>
+    runPrepareForWatcher(cwd, env),
   );
   let watcherError: Error | undefined;
   let stopping = false;
@@ -578,7 +696,7 @@ async function watchForTranslationChanges(
     stopping = true;
     void Promise.all([
       sourceWatcher.close(),
-      diagnosticsServer.close(),
+      diagnosticsServer?.close(),
     ]).then(
       () => resolveClosed?.(),
       (error: unknown) => {
@@ -600,7 +718,9 @@ async function watchForTranslationChanges(
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   console.log(
-    `Watching src/ for translation strings. Source diagnostics: http://127.0.0.1:${diagnosticsServer.port}. Press Ctrl+C to stop.`,
+    diagnosticsServer
+      ? `Watching src/ for translation strings. Source diagnostics: http://127.0.0.1:${diagnosticsServer.port}. Press Ctrl+C to stop.`
+      : "Watching src/ for translation strings. Press Ctrl+C to stop.",
   );
   await closePromise;
   process.removeListener("SIGINT", stop);

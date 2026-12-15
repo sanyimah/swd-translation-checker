@@ -6,6 +6,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { installPrepareRunner, setupPreparationScripts } from "./prepare-runner.js";
 
 const CONFIG_NAMES = [
   "i18n-keys.config.ts",
@@ -31,15 +32,21 @@ const ENTRYPOINTS = [
   "src/index.cjs",
 ];
 
-function configTemplate(runtimeCatalog: string, appId: string, projectName: string): string {
+function configTemplate(runtimeCatalog: string, appId: string, projectName: string, include: string[]): string {
   return `const appId = process.env.I18N_APP_ID || ${JSON.stringify(appId)};
-const baseUrl = process.env.TRANSLATIONS_API_URL;
+// Set TRANSLATIONS_DB_CONNECTION_STRING in .env.local to sync with ReviewDesk.
+// The CLI sends sources before DeepL runs, then loads approved translations.
+const database = process.env.TRANSLATIONS_DB_CONNECTION_STRING?.trim();
+const reviewDesk = Boolean(database && !database.startsWith("file:"));
+const baseUrl = reviewDesk ? undefined : process.env.TRANSLATIONS_API_URL;
 const token = process.env.TRANSLATIONS_API_TOKEN;
 
 export default {
   projectName: process.env.I18N_PROJECT_NAME || ${JSON.stringify(projectName)},
   appId,
-  include: ["src/**/*.{js,jsx,ts,tsx}"],
+  reviewDesk,
+  maxKeyLength: 2000,
+  include: [${include.map(pattern => JSON.stringify(pattern)).join(", ")}],
   exclude: ["**/*.test.*", "**/*.stories.*", "**/*.generated.*"],
   functions: ["t"],
   hooks: [],
@@ -54,6 +61,9 @@ export default {
         headers: token ? { Authorization: \`Bearer \${token}\` } : undefined,
         getUrl: (id) => \`/generics/translations/\${encodeURIComponent(id)}\`,
         postUrl: (id) => \`/generics/translations/\${encodeURIComponent(id)}\`,
+        sourcesUrl: (id) => \`/generics/translations/\${encodeURIComponent(id)}/sources\`,
+        buildSourcesPayload: (keys, appId) => ({ appId, keys }),
+        draftsUrl: (id) => \`/generics/translations/\${encodeURIComponent(id)}/drafts\`,
         buildPayload: (keys, appId, catalog = {}) => ({
           appId,
           strings: keys.map((key) => ({
@@ -83,15 +93,6 @@ export interface InitializeResult {
   overlayEnabled: boolean;
 }
 
-export class EntrypointNotFoundError extends Error {
-  constructor() {
-    super(
-      "Could not detect an app entrypoint under src/. Add src/main.js, src/main.tsx, src/index.js, or rerun init with --entry <path>.",
-    );
-    this.name = "EntrypointNotFoundError";
-  }
-}
-
 function resolveEntrypoint(cwd: string, requested?: string): string {
   const candidate = requested
     ? path.resolve(cwd, requested)
@@ -99,7 +100,7 @@ function resolveEntrypoint(cwd: string, requested?: string): string {
         existsSync(file),
       );
   if (!candidate) {
-    throw new EntrypointNotFoundError();
+    return "";
   }
   const relative = path.relative(cwd, candidate);
   if (
@@ -142,25 +143,31 @@ export function initializeProject(
     scripts?: Record<string, string>;
   } & Record<string, unknown>;
   const entrypoint = resolveEntrypoint(cwd, requestedEntrypoint);
-  let source = readFileSync(entrypoint, "utf8");
-  const esm = entrypointUsesEsm(entrypoint, source, packageJson.type);
+  let source = entrypoint ? readFileSync(entrypoint, "utf8") : "";
+  const esm = !entrypoint || entrypointUsesEsm(entrypoint, source, packageJson.type);
   const configPath = CONFIG_NAMES
     .map((name) => path.join(cwd, name))
     .find((file) => existsSync(file));
   const configCreated = !configPath;
   const projectName = typeof packageJson.name === "string" ? packageJson.name : path.basename(cwd);
-  const appId = `${projectName.replace(/[^a-zA-Z0-9_-]/g, "-")}-${randomUUID()}`;
+  const slug = projectName.toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^[-_]+/, "").slice(0, 160);
+  const appId = `${slug || "app"}-${randomUUID()}`;
   const srcDirectory = path.join(cwd, "src");
   const catalogName = esm ? "i18n.generated.js" : "i18n.generated.cjs";
   const runtimeCatalog = path.join("src", catalogName).replace(/\\/g, "/");
   const catalogPath = path.join(cwd, runtimeCatalog);
-  const overlayEnabled = esm && Boolean(packageJson.scripts?.dev);
+  const overlayEnabled = Boolean(entrypoint && esm && (packageJson.scripts?.dev || packageJson.scripts?.start));
+  const include = ["src/**/*.{js,jsx,ts,tsx}"];
+  for (const root of ["app", "pages", "components", "views", "client/src", "ClientApp/src", "frontend/src"]) {
+    if (existsSync(path.join(cwd, root))) include.push(root + "/**/*.{js,jsx,ts,tsx}");
+  }
+  if (!entrypoint) include.push("*.{js,jsx,ts,tsx}");
 
   mkdirSync(srcDirectory, { recursive: true });
   if (configCreated) {
     writeFileSync(
       path.join(cwd, "i18n-keys.config.mjs"),
-      configTemplate(runtimeCatalog, appId, projectName),
+      configTemplate(runtimeCatalog, appId, projectName, include),
       "utf8",
     );
   }
@@ -169,7 +176,7 @@ export function initializeProject(
   }
 
   const bootstraps: string[] = [];
-  if (!source.includes(catalogName)) {
+  if (entrypoint && !source.includes(catalogName)) {
     const relativeCatalog = path
       .relative(path.dirname(entrypoint), catalogPath)
       .replace(/\\/g, "/");
@@ -199,64 +206,13 @@ export function initializeProject(
   }
 
   const scripts = packageJson.scripts ?? {};
-  const hooksAdded: string[] = [];
-  let hooksReady = false;
-  const originalDevCommand = "i18n-keys:dev:original";
-  let devWatchEnabled = false;
-  if (scripts.dev) {
-    if (scripts.dev === "i18n-keys dev") {
-      devWatchEnabled = typeof scripts[originalDevCommand] === "string";
-    } else {
-      if (
-        scripts[originalDevCommand] &&
-        scripts[originalDevCommand] !== scripts.dev
-      ) {
-        throw new Error(
-          `Cannot enable live translation watching: package.json already defines the reserved "${originalDevCommand}" script.`,
-        );
-      }
-      scripts[originalDevCommand] = scripts.dev;
-      scripts.dev = "i18n-keys dev";
-      devWatchEnabled = true;
-    }
-  }
-  for (const command of ["dev", "start", "build", "serve", "preview"]) {
-    if (!scripts[command]) continue;
-    const hook = `pre${command}`;
-    const current = scripts[hook] ?? "";
-    if (/\bi18n-keys\s+generate\b/.test(scripts[command])) {
-      hooksReady = true;
-      continue;
-    }
-    if (command === "dev" || command === "start") {
-      if (/\bi18n-keys\s+prepare\b/.test(current)) {
-        hooksReady = true;
-        continue;
-      }
-      if (/\bi18n-keys\s+generate\b/.test(current)) {
-        scripts[hook] = current.replace(/\bi18n-keys\s+generate\b/, "i18n-keys prepare");
-        hooksAdded.push(hook);
-        hooksReady = true;
-        continue;
-      }
-    } else if (/\bi18n-keys\s+generate\b/.test(current)) {
-      hooksReady = true;
-      continue;
-    }
-    const commandToRun = command === "dev" || command === "start"
-      ? "i18n-keys prepare"
-      : "i18n-keys generate";
-    scripts[hook] = current
-      ? `${current} && ${commandToRun}`
-      : commandToRun;
-    hooksAdded.push(hook);
-    hooksReady = true;
-  }
+  const runner = installPrepareRunner(cwd, runtimeCatalog);
+  const { hooksAdded, hooksReady, devWatchEnabled } = setupPreparationScripts(scripts, runner);
   packageJson.scripts = scripts;
   writeFileSync(packageFile, `${JSON.stringify(packageJson, null, 2)}\n`, "utf8");
 
   return {
-    entrypoint: path.relative(cwd, entrypoint),
+    entrypoint: entrypoint ? path.relative(cwd, entrypoint) : "",
     configCreated,
     hooksAdded,
     hooksReady,

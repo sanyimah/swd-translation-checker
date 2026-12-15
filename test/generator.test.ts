@@ -47,127 +47,6 @@ describe("translation file generation", () => {
     }
   });
 
-  it("stops translating on a MyMemory quota response and leaves remaining entries missing", async () => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "i18n-keys-quota-"));
-    const translationsPath = path.join(cwd, "Translations");
-    const responses = [
-      {
-        status: 200,
-        body: {
-          responseStatus: 200,
-          responseData: { translatedText: "Bonjour" },
-        },
-      },
-      {
-        status: 200,
-        body: {
-          responseStatus: 403,
-          responseDetails:
-            "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY.",
-        },
-      },
-    ];
-    const fetchMock = vi.fn(async () => {
-      const response = responses.shift();
-      if (!response) throw new Error("Unexpected additional translation request");
-      return {
-        status: response.status,
-        text: async () => JSON.stringify(response.body),
-      };
-    });
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.stubGlobal("fetch", fetchMock);
-
-    try {
-      await expect(
-        generateTranslationFiles(["Hello"], cwd, "Translations", {
-          checkGrammar: async () => ({ matches: [] }),
-        }),
-      ).resolves.toBeUndefined();
-
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(JSON.parse(await readFile(path.join(translationsPath, "fr.json"), "utf8"))).toEqual({
-        Hello: "Bonjour",
-      });
-      const runtimeCatalogSource = await readFile(
-        path.join(cwd, "src", "i18n.generated.js"),
-        "utf8",
-      );
-      const runtimeCatalog = JSON.parse(
-        runtimeCatalogSource
-          .slice(runtimeCatalogSource.indexOf("=") + 1)
-          .trim()
-          .replace(/;$/, ""),
-      );
-      expect(runtimeCatalog.fr.Hello).toBe("Bonjour");
-      expect(runtimeCatalog.zh.Hello).toBeUndefined();
-      for (const locale of ["zh", "es", "de", "it", "pt"]) {
-        expect(
-          JSON.parse(await readFile(path.join(translationsPath, `${locale}.json`), "utf8")),
-        ).toEqual({});
-      }
-      expect(warning).toHaveBeenCalledWith(
-        expect.stringContaining("remaining translations are left missing"),
-      );
-    } finally {
-      vi.unstubAllGlobals();
-      warning.mockRestore();
-      await rm(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it("sends the configured MyMemory email in the request", async () => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "i18n-keys-email-"));
-    const cwdWithoutEmail = await mkdtemp(path.join(os.tmpdir(), "i18n-keys-no-email-"));
-    const previousEmail = process.env.MYMEMORY_EMAIL;
-    const previousAlias = process.env.TRANSLATE_EMAIL;
-    process.env.MYMEMORY_EMAIL = "translator@example.org";
-    delete process.env.TRANSLATE_EMAIL;
-    const requestedEmails: (string | null)[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL | Request) => {
-        requestedEmails.push(new URL(String(input)).searchParams.get("de"));
-        return {
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              responseStatus: 200,
-              responseData: { translatedText: "Translated" },
-            }),
-        };
-      }),
-    );
-
-    try {
-      await generateTranslationFiles(["Hello"], cwd, "Translations", {
-        checkGrammar: async () => ({ matches: [] }),
-      });
-
-      expect(requestedEmails.length).toBeGreaterThan(0);
-      expect(requestedEmails.every((email) => email === "translator@example.org")).toBe(
-        true,
-      );
-
-      const emailRequestCount = requestedEmails.length;
-      delete process.env.MYMEMORY_EMAIL;
-      await generateTranslationFiles(["Goodbye"], cwdWithoutEmail, "Translations", {
-        checkGrammar: async () => ({ matches: [] }),
-      });
-      expect(
-        requestedEmails.slice(emailRequestCount).every((email) => email === null),
-      ).toBe(true);
-    } finally {
-      if (previousEmail === undefined) delete process.env.MYMEMORY_EMAIL;
-      else process.env.MYMEMORY_EMAIL = previousEmail;
-      if (previousAlias === undefined) delete process.env.TRANSLATE_EMAIL;
-      else process.env.TRANSLATE_EMAIL = previousAlias;
-      vi.unstubAllGlobals();
-      await rm(cwd, { recursive: true, force: true });
-      await rm(cwdWithoutEmail, { recursive: true, force: true });
-    }
-  });
-
   it("uses node-fetch for custom translation engines when global fetch is unavailable", async () => {
     const cwd = await mkdtemp(path.join(os.tmpdir(), "i18n-keys-node-fetch-"));
     const previousEngine = process.env.TRANSLATE_ENGINE;
@@ -219,10 +98,12 @@ describe("translation file generation", () => {
     const cwd = await mkdtemp(path.join(os.tmpdir(), "i18n-keys-deepl-"));
     const previousEngine = process.env.TRANSLATE_ENGINE;
     const previousKey = process.env.TRANSLATE_KEY;
+    const previousDeepLKey = process.env.DEEPL_API_KEY;
     const previousUrl = process.env.TRANSLATE_URL;
     const requests: { url: string; init?: RequestInit }[] = [];
-    process.env.TRANSLATE_ENGINE = "deepl";
-    process.env.TRANSLATE_KEY = "test-key:fx";
+    delete process.env.TRANSLATE_ENGINE;
+    delete process.env.TRANSLATE_KEY;
+    process.env.DEEPL_API_KEY = "test-key:fx";
     delete process.env.TRANSLATE_URL;
     vi.stubGlobal(
       "fetch",
@@ -268,6 +149,8 @@ describe("translation file generation", () => {
       else process.env.TRANSLATE_ENGINE = previousEngine;
       if (previousKey === undefined) delete process.env.TRANSLATE_KEY;
       else process.env.TRANSLATE_KEY = previousKey;
+      if (previousDeepLKey === undefined) delete process.env.DEEPL_API_KEY;
+      else process.env.DEEPL_API_KEY = previousDeepLKey;
       if (previousUrl === undefined) delete process.env.TRANSLATE_URL;
       else process.env.TRANSLATE_URL = previousUrl;
       vi.unstubAllGlobals();

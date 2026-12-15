@@ -17,6 +17,12 @@ export interface DiagnosticsServer {
   close: () => Promise<void>;
 }
 
+export class DiagnosticsPortInUseError extends Error {
+  constructor(port: number) {
+    super(`Could not start the diagnostics overlay: port ${port} is already in use.`);
+  }
+}
+
 export async function startDiagnosticsServer(
   config: ResolvedConfig,
   port = OVERLAY_PORT,
@@ -132,9 +138,7 @@ export async function startDiagnosticsServer(
       "code" in error &&
       error.code === "EADDRINUSE"
     ) {
-      throw new Error(
-        `Could not start the diagnostics overlay: port ${port} is already in use.`,
-      );
+      throw new DiagnosticsPortInUseError(port);
     }
     throw error;
   });

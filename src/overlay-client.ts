@@ -51,7 +51,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function startTranslationDiagnosticsOverlay(): void {
+export function startTranslationDiagnosticsOverlay(port = OVERLAY_PORT): void {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   if (!isLocalHost(window.location.hostname)) return;
   if ((import.meta as DevelopmentImportMeta).env?.DEV === false) return;
@@ -410,7 +410,7 @@ export function startTranslationDiagnosticsOverlay(): void {
   };
 
   const events = new EventSource(
-    `http://127.0.0.1:${OVERLAY_PORT}/events`,
+    `http://127.0.0.1:${port}/events`,
   );
   events.onopen = () => {
     connection.textContent = "live";

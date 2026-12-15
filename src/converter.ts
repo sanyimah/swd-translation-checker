@@ -183,6 +183,42 @@ function isExcludedText(node: ts.JsxText, transComponents: Set<string>): boolean
   return false;
 }
 
+export function wrapApplicationText(file: string, text: string): string {
+  if (!/\.[jt]sx?$/.test(file) || !/(<[A-Za-z>]|\bt\s*\()/.test(text)) return text;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file));
+  if ((source as ts.SourceFile & { parseDiagnostics: ts.Diagnostic[] }).parseDiagnostics.length) return text;
+  const runtime = "@sanyimah/swd-translation-checker/runtime";
+  const config = { functions: ["t"], hooks: [], i18nObjects: [] };
+  let imported = false;
+  let called = false;
+  let blocked = false;
+  const inspect = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === "t") {
+      const spec = node.parent;
+      if (ts.isImportSpecifier(spec) && !spec.isTypeOnly && !spec.propertyName &&
+          !spec.parent.parent.isTypeOnly &&
+          ts.isStringLiteral(spec.parent.parent.parent.moduleSpecifier) &&
+          spec.parent.parent.parent.moduleSpecifier.text === runtime) imported = true;
+      else if (ts.isCallExpression(spec) && spec.expression === node) called = true;
+      else blocked = true;
+    }
+    ts.forEachChild(node, inspect);
+  };
+  inspect(source);
+  if (blocked) return text;
+  if (imported) return convertJsxText(file, text, config).code;
+  if (!ts.isExternalModule(source)) return text;
+  let offset = source.statements[0]?.getStart(source) ?? 0;
+  for (const statement of source.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
+    offset = statement.end;
+  }
+  const withImport = text.slice(0, offset) + (offset ? "\n" : "") +
+    `import { t } from "${runtime}";\n` + text.slice(offset);
+  const result = convertJsxText(file, withImport, config);
+  return called || result.converted.length ? result.code : text;
+}
+
 export function convertJsxText(
   file: string,
   text: string,

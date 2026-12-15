@@ -22,8 +22,11 @@ function defaultInclude(): string[] {
 
 export function resolveConfig(raw: ToolkitConfig, cwd: string): ResolvedConfig {
   if (!raw) throw new Error("Config error: expected a configuration object.");
+  const database = process.env.TRANSLATIONS_DB_CONNECTION_STRING?.trim();
+  const reviewDesk = raw.reviewDesk ?? Boolean(!raw.adapter && database && !database.startsWith("file:"));
   return {
     ...raw,
+    reviewDesk,
     cwd,
     include: raw.include ?? defaultInclude(),
     exclude: raw.exclude ?? [],
@@ -32,7 +35,7 @@ export function resolveConfig(raw: ToolkitConfig, cwd: string): ResolvedConfig {
     i18nObjects: raw.i18nObjects ?? ["i18n", "i18next"],
     transComponents: raw.transComponents ?? ["Trans"],
     dynamicKeys: raw.dynamicKeys ?? "warn",
-    maxKeyLength: raw.maxKeyLength ?? 500,
+    maxKeyLength: raw.maxKeyLength ?? (reviewDesk ? 2000 : 500),
     mockFile: raw.mockFile ?? ".i18n-keys-mock.json",
     translationsDir: raw.translationsDir ?? "Translations",
     runtimeCatalog: raw.runtimeCatalog ?? "src/i18n.generated.js",
